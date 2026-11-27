@@ -156,13 +156,72 @@ For a finance dashboard, a wrong number that looks right is the worst possible o
 - **`backend/app/api/v1/dashboard.py`**: the summary endpoint turns that failure into a clear `503 Revenue data is temporarily unavailable` response. The frontend already handles errors and shows "Failed to load revenue data".
 
 ### How I confirmed the fix ✅
-*(pending)* With Postgres stopped, the same request should return a 503 error and nothing should be cached. With Postgres running again, Ocean's `prop-001` should show the real $0 / 0 bookings.
+- With Postgres stopped, the same request now returns `503: Revenue data is temporarily unavailable`, and the Redis key stays empty, so nothing fake is cached.
+- With Postgres running again, Ocean's Mountain Lodge Beta shows the real **$0.00 / 0 reservations**.
 
 **For the video:** stop Postgres, show the API returning $1,000 for Ocean while the database is off, show the cached fake value in Redis, then show the fix returning an error instead.
 
 ---
 
+## Bug 5: March totals were wrong because of time zones
+
+**Which complaint this explains:** Sunset said *"we're showing different totals for March."*
+
+### What I noticed
+There were actually three problems hiding behind this complaint:
+
+1. **The dashboard couldn't show March at all.** It only ever showed an all-time total, even though the page says "Monthly performance insights".
+2. **The monthly function was unfinished.** `calculate_monthly_revenue()` in `reservations.py` had the SQL written but commented out, and it always returned `0`. Nothing called it. Its SQL also used `tenant_id`, but the function didn't even take a `tenant_id` parameter.
+3. **Its month boundaries ignored the property's time zone.** It built `datetime(2024, 3, 1)` with no time zone, so the database read the boundaries as **UTC**.
+
+Point 3 is what causes the mismatch. I ran a query showing each booking's check-in time in both UTC and Paris time:
+
+| Booking | Amount | Check-in (UTC) | Check-in (Paris) |
+|---|---|---|---|
+| res-tz-1 | 1,250.000 | **2024-02-29** 23:30 | **2024-03-01** 00:30 |
+| res-dec-1 | 333.333 | 2024-03-15 10:00 | 2024-03-15 11:00 |
+| res-dec-2 | 333.333 | 2024-03-16 10:00 | 2024-03-16 11:00 |
+| res-dec-3 | 333.334 | 2024-03-17 10:00 | 2024-03-17 11:00 |
+
+Beach House Alpha is in **Paris**. For the guest and for Sunset, `res-tz-1` checks in **just after midnight on March 1**. In UTC it's still **February 29**, so a UTC month filter puts it in February:
+
+- **March in UTC (wrong):** $1,000.00 from 3 bookings
+- **March in Paris time (what Sunset's records say):** $2,250.00 from 4 bookings
+
+That's a $1,250 difference, more than half of the month's revenue.
+
+### Why it happened
+Months were calculated in UTC instead of each property's **local** time zone. The `properties` table already stores a `timezone` for each property (`Europe/Paris`, `America/New_York`), but the code never used it.
+
+### What I changed
+- **`backend/app/services/reservations.py`**: finished `calculate_monthly_revenue()`.
+  - It now takes `tenant_id` and filters by it.
+  - The month boundaries are built **in the property's own time zone**, inside SQL:
+    ```sql
+    r.check_in_date >= (make_timestamp(:year, :month, 1, 0, 0, 0) AT TIME ZONE p.timezone)
+    ```
+    This means "midnight on March 1 in Paris", and Postgres converts it to the correct instant. Properties in New York use New York midnight, and so on.
+  - It returns $0 / 0 bookings (not an error) for months with no bookings.
+- **`backend/app/services/cache.py`**: when a month is given, it uses the monthly calculation. The **month is now part of the cache key** too (e.g. `revenue:tenant-a:prop-001:2024-03`), so a March total can never be served as the all-time total or as another month.
+- **`backend/app/api/v1/dashboard.py`**: `/dashboard/summary` accepts optional `month` and `year` parameters (both or neither).
+- **Frontend**: added a **Month** picker on the dashboard (`Dashboard.tsx`), plus an "All time" button to clear it. The revenue card's title shows the selected period (`RevenueSummary.tsx`, `secureApi.ts`).
+
+### How I confirmed the fix ✅
+Checked through the API as Sunset:
+
+| Request | Result |
+|---|---|
+| Beach House Alpha, all time | $2,250.00 / 4 bookings |
+| Beach House Alpha, **March 2024** | **$2,250.00 / 4 bookings** (the Paris midnight booking is counted) |
+| Beach House Alpha, February 2024 | $0.00 / 0 bookings |
+| City Apartment Downtown, March 2024 | $4,975.50 / 4 bookings |
+
+*(pending browser check)*
+
+**For the video:** show the UTC vs Paris query result, explain the midnight booking, show the old placeholder function returning `0`, then pick March 2024 on the dashboard and show $2,250.
+
+---
+
 ## Bugs found but not fixed yet
 
-- **March totals:** the revenue isn't filtered by month, and dates are handled in UTC instead of each property's local time zone.
 - **A few cents off:** amounts are stored with 3 decimal places and converted to a floating-point number before being sent to the browser.

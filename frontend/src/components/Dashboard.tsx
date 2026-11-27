@@ -12,6 +12,7 @@ const Dashboard: React.FC = () => {
   // so each client only sees (and can only select) their own properties.
   const [properties, setProperties] = useState<Property[]>([]);
   const [selectedProperty, setSelectedProperty] = useState('');
+  const [selectedPeriod, setSelectedPeriod] = useState(''); // "YYYY-MM", or '' for all time
   const [propertiesError, setPropertiesError] = useState('');
 
   useEffect(() => {
@@ -41,6 +42,29 @@ const Dashboard: React.FC = () => {
                 </p>
               </div>
               
+              <div className="flex flex-col sm:flex-row gap-4">
+              {/* Month Selector (empty = all time) */}
+              <div className="flex flex-col sm:items-end">
+                <label className="text-xs font-medium text-gray-700 mb-1">Month</label>
+                <div className="flex gap-2">
+                  <input
+                    type="month"
+                    value={selectedPeriod}
+                    onChange={(e) => setSelectedPeriod(e.target.value)}
+                    className="block px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-blue-500 focus:border-blue-500 text-sm"
+                  />
+                  {selectedPeriod && (
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPeriod('')}
+                      className="px-3 py-2 text-sm text-gray-600 border border-gray-300 rounded-md hover:bg-gray-50"
+                    >
+                      All time
+                    </button>
+                  )}
+                </div>
+              </div>
+
               {/* Property Selector */}
               <div className="flex flex-col sm:items-end">
                 <label className="text-xs font-medium text-gray-700 mb-1">Select Property</label>
@@ -56,6 +80,7 @@ const Dashboard: React.FC = () => {
                   ))}
                 </select>
               </div>
+              </div>
             </div>
           </div>
 
@@ -63,7 +88,7 @@ const Dashboard: React.FC = () => {
             {propertiesError && (
               <div className="p-4 text-red-500 bg-red-50 rounded-lg">{propertiesError}</div>
             )}
-            {selectedProperty && <RevenueSummary propertyId={selectedProperty} />}
+            {selectedProperty && <RevenueSummary propertyId={selectedProperty} period={selectedPeriod} />}
           </div>
         </div>
       </div>
