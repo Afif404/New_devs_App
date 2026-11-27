@@ -130,6 +130,39 @@ The dropdown list was **hardcoded in the frontend** (`Dashboard.tsx`), and the b
 
 ---
 
+## Bug 4: When the database was down, the dashboard made up numbers
+
+**Which complaint this relates to:** both of them. It produces wrong totals (Sunset) and shows another company's figures (Ocean).
+
+### What I noticed
+I first hit this by accident during Bug 1: Postgres wasn't running, but the dashboard still showed confident-looking numbers. To reproduce it on purpose:
+
+1. Stopped Postgres and cleared the cache.
+2. Logged in as Ocean and requested revenue for Ocean's `prop-001` (Mountain Lodge Beta, which has **no bookings**).
+3. The API answered `total_revenue: 1000.0, reservations_count: 3`.
+
+So with the database **completely offline**, Ocean was shown $1,000 from 3 bookings. Those figures come from the hardcoded mock table, and they're Sunset's mock values for its own `prop-001`. Then I checked Redis: the fake result had been **cached under Ocean's key** (`revenue:tenant-b:prop-001`), so Ocean would keep seeing it for 5 minutes even after the database came back.
+
+### Why it happened
+`calculate_total_revenue()` in `reservations.py` wrapped the database query in `try/except`. On **any** error it returned numbers from a hardcoded `mock_data` table instead of reporting the problem. That table:
+- is keyed only by property ID, so it ignores which company is asking;
+- looks completely realistic, so nobody can tell it's fake;
+- was cached like real data, so the fake numbers stuck around after the database recovered.
+
+For a finance dashboard, a wrong number that looks right is the worst possible outcome. An error message is much safer.
+
+### What I changed
+- **`backend/app/services/reservations.py`**: deleted the mock fallback. If the query fails, the error is logged and re-raised. Because the error happens before the cache write, **nothing gets cached**.
+- **`backend/app/api/v1/dashboard.py`**: the summary endpoint turns that failure into a clear `503 Revenue data is temporarily unavailable` response. The frontend already handles errors and shows "Failed to load revenue data".
+
+### How I confirmed the fix ✅
+*(pending)* With Postgres stopped, the same request should return a 503 error and nothing should be cached. With Postgres running again, Ocean's `prop-001` should show the real $0 / 0 bookings.
+
+**For the video:** stop Postgres, show the API returning $1,000 for Ocean while the database is off, show the cached fake value in Redis, then show the fix returning an error instead.
+
+---
+
 ## Bugs found but not fixed yet
 
-- **The fake-data fallback is still there.** If the database is unreachable, the code still returns mock numbers, and those ignore the tenant too.
+- **March totals:** the revenue isn't filtered by month, and dates are handled in UTC instead of each property's local time zone.
+- **A few cents off:** amounts are stored with 3 decimal places and converted to a floating-point number before being sent to the browser.
