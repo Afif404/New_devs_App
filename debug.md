@@ -1,0 +1,98 @@
+# Debugging the Revenue Dashboard
+
+These are my notes from investigating the client complaints in `ASSIGNMENT.md`. Each bug covers what I noticed, why it happened, what I changed, and how to show it's fixed. I fixed them one at a time, in this order.
+
+---
+
+## Bug 1: The dashboard was showing fake numbers
+
+**Which complaint this explains:** Sunset Properties said *"the revenue numbers don't match our internal records."*
+
+### What I noticed
+I logged in as Sunset and clicked through every property. The numbers looked believable, but when I compared them with the actual database, Beach House Alpha was wrong:
+
+- **Dashboard said:** $1,000.00 from 3 bookings
+- **Database actually has:** $2,250.00 from 4 bookings
+
+Then I found a hardcoded `mock_data` table in `reservations.py`, and **every number on the dashboard matched it exactly**. The dashboard wasn't reading the database at all. It was showing placeholder data.
+
+The backend terminal also printed `Database error for prop-001 ...` on every page load, so something was failing quietly in the background.
+
+### Why it happened
+The revenue function in `reservations.py` tries to query the database, and if anything goes wrong it catches the error and **silently returns the fake numbers instead**. No error reaches the user, so the dashboard looks fine while showing made-up data.
+
+The database query failed every single time, for four separate reasons. Any one of them alone would have broken it:
+
+1. **It looked for settings that don't exist.** `database_pool.py` built the connection string from `settings.supabase_db_user`, `supabase_db_password`, and so on. None of those are defined in `config.py`; the real setting is `database_url`.
+2. **It used the wrong kind of connection pool.** `QueuePool` only works with regular (synchronous) database code, but this app uses async code, which needs a different pool.
+3. **`get_session()` was written as `async def`.** The code that calls it uses `async with db_pool.get_session()`, which doesn't work when the function is async.
+4. **A required package was missing.** SQLAlchemy needs a library called `greenlet` for async database access, and it wasn't in `requirements.txt`.
+
+There was also a smaller problem: every request created a brand-new connection pool instead of reusing one. That's slow and wasteful.
+
+### What I changed
+- **`backend/app/core/database_pool.py`**
+  - Reads the real `DATABASE_URL` setting and converts it to the async format (`postgresql+asyncpg://`).
+  - Removed `QueuePool`, so SQLAlchemy uses its proper async pool automatically.
+  - Changed `get_session()` to a normal function, so `async with` works.
+  - Made `initialize()` set the pool up only once, then reuse it.
+- **`backend/app/services/reservations.py`**: uses the one shared pool instead of creating a new one on every request.
+- **`backend/requirements.txt`**: changed `sqlalchemy` to `sqlalchemy[asyncio]`, which installs `greenlet` automatically.
+
+### How I confirmed the fix ✅
+1. Cleared the Redis cache (`redis-cli FLUSHALL`), because the old fake values were cached for 5 minutes.
+2. Refreshed the dashboard as Sunset.
+3. Beach House Alpha now shows **$2,250.00 from 4 bookings**, which matches the database. The `Database error` message is gone from the logs.
+
+### Something interesting I hit along the way
+After the fix, I briefly saw the fake numbers again. It turned out Postgres simply wasn't running. That proved the point: **the code shows fake data whenever the database is unreachable, for any reason.** That's dangerous for a finance dashboard, because a wrong number that looks real is worse than an error message. I deal with this fallback under Bug 2.
+
+**For the video:** show the mock table in `reservations.py` next to the dashboard values, then the four problems in `database_pool.py`, then the corrected dashboard.
+
+---
+
+## Bug 2: Ocean Rentals could see Sunset's revenue (cache leak)
+
+**Which complaint this explains:** Ocean Rentals said *"sometimes when we refresh the page, we see revenue numbers that look like they belong to another company."*
+
+### What I noticed
+Both companies have a property with the **same ID, `prop-001`**:
+- Sunset's `prop-001` is **Beach House Alpha**: 4 bookings, $2,250.
+- Ocean's `prop-001` is **Mountain Lodge Beta**: no bookings, so it should show $0.
+
+To reproduce it:
+1. Cleared the cache.
+2. Logged in as Sunset and opened `prop-001`, which showed $2,250 from 4 bookings (correct for Sunset).
+3. Logged out, logged in as Ocean, and opened `prop-001` without clearing the cache. It **also showed $2,250 from 4 bookings**, which is Sunset's private data.
+
+### Why it happened
+The revenue result is cached in Redis for 5 minutes, and the cache key was built from **only the property ID**:
+
+```python
+cache_key = f"revenue:{property_id}"     # e.g. "revenue:prop-001"
+```
+
+So when Sunset loaded `prop-001`, its numbers were saved under `revenue:prop-001`. When Ocean asked for `prop-001` shortly after, the backend found that key and returned Sunset's numbers without ever checking which company they belonged to.
+
+This explains why the client said **"sometimes"**: it only happens if the other company viewed the same property ID within the last 5 minutes. The database query itself was fine, because it filters by tenant. The cache in front of it was the problem.
+
+### What I changed
+- **`backend/app/services/cache.py`**: the cache key now includes the tenant.
+
+```python
+cache_key = f"revenue:{tenant_id}:{property_id}"   # e.g. "revenue:tenant-a:prop-001"
+```
+
+Each company now gets its own separate cache entry, so one can never be served the other's data.
+
+### How I confirmed the fix ✅
+*(pending)* Repeat the same steps without clearing the cache in between: Sunset sees $2,250 / 4 bookings, and Ocean sees $0 / 0 bookings for its own `prop-001`.
+
+**For the video:** reproduce the leak first (Sunset, then Ocean, same numbers), show the one-line cache key, apply the fix, then repeat the steps to show Ocean now sees its own data.
+
+---
+
+## Bugs found but not fixed yet
+
+- **Sunset can see Ocean Rentals' properties.** Lakeside Cottage and Urban Loft belong to Ocean Rentals, but they show up in Sunset's dropdown, and the dropdown labels are the same for both companies.
+- **The fake-data fallback is still there.** If the database is unreachable, the code still returns mock numbers, and those ignore the tenant too.
