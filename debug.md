@@ -92,7 +92,44 @@ Each company now gets its own separate cache entry, so one can never be served t
 
 ---
 
+## Bug 3: Both clients saw the same (wrong) list of properties
+
+**Which complaint this relates to:** Ocean's privacy concern, and general confusion about which numbers belong to whom.
+
+### What I noticed
+I logged in as Sunset and then as Ocean, and **both saw exactly the same 5 properties with exactly the same names**:
+
+> Beach House Alpha, City Apartment Downtown, Country Villa Estate, Lakeside Cottage, Urban Loft Modern
+
+According to the database, each company owns only three of these:
+
+| Sunset Properties (tenant-a) | Ocean Rentals (tenant-b) |
+|---|---|
+| prop-001: Beach House Alpha | prop-001: **Mountain Lodge Beta** |
+| prop-002: City Apartment Downtown | prop-004: Lakeside Cottage |
+| prop-003: Country Villa Estate | prop-005: Urban Loft Modern |
+
+So:
+- Sunset was shown Ocean's property names (Lakeside Cottage, Urban Loft), which reveals another client's portfolio.
+- Ocean was shown Sunset's property names, and its own `prop-001` was mislabelled "Beach House Alpha" when it's really "Mountain Lodge Beta".
+
+### Why it happened
+The dropdown list was **hardcoded in the frontend** (`Dashboard.tsx`), and the backend had no endpoint that returns a company's own properties. Every user got the same fixed list no matter who logged in.
+
+### What I changed
+- **Backend, `backend/app/services/reservations.py`**: added `get_tenant_properties(tenant_id)`, which reads the `properties` table filtered by the logged-in user's tenant.
+- **Backend, `backend/app/api/v1/dashboard.py`**: added `GET /api/v1/dashboard/properties`. The tenant comes from the user's login token, never from the browser, so a user can't ask for another company's list.
+- **Frontend, `frontend/src/lib/secureApi.ts`**: added `getDashboardProperties()`.
+- **Frontend, `frontend/src/components/Dashboard.tsx`**: removed the hardcoded list. The dropdown now loads from the new endpoint and selects the company's first property automatically.
+
+### How I confirmed the fix ✅
+- Sunset now sees only Beach House Alpha, City Apartment Downtown and Country Villa Estate, which matches `seed.sql`.
+- Ocean's list from the new endpoint is Mountain Lodge Beta, Lakeside Cottage and Urban Loft Modern, which also matches `seed.sql`.
+
+**For the video:** show the hardcoded array in `Dashboard.tsx`, log in as both clients to show the identical list, then show the new endpoint and the corrected dropdown for each client.
+
+---
+
 ## Bugs found but not fixed yet
 
-- **Sunset can see Ocean Rentals' properties.** Lakeside Cottage and Urban Loft belong to Ocean Rentals, but they show up in Sunset's dropdown, and the dropdown labels are the same for both companies.
 - **The fake-data fallback is still there.** If the database is unreachable, the code still returns mock numbers, and those ignore the tenant too.

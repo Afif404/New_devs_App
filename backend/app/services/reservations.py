@@ -31,6 +31,29 @@ async def calculate_monthly_revenue(property_id: str, month: int, year: int, db_
     
     return Decimal('0') # Placeholder for now until DB connection is finalized
 
+async def get_tenant_properties(tenant_id: str) -> List[Dict[str, Any]]:
+    """
+    Returns only the properties that belong to the given tenant.
+    """
+    from app.core.database_pool import db_pool
+    from sqlalchemy import text
+
+    await db_pool.initialize()
+    async with db_pool.get_session() as session:
+        result = await session.execute(
+            text("""
+                SELECT id, name, timezone
+                FROM properties
+                WHERE tenant_id = :tenant_id
+                ORDER BY id
+            """),
+            {"tenant_id": tenant_id},
+        )
+        return [
+            {"id": row.id, "name": row.name, "timezone": row.timezone}
+            for row in result.fetchall()
+        ]
+
 async def calculate_total_revenue(property_id: str, tenant_id: str) -> Dict[str, Any]:
     """
     Aggregates revenue from database.
